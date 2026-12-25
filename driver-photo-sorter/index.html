@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Driver Photo Sorter</title>
+<style>
+:root{color-scheme:dark;--bg:#161718;--panel:#1f2123;--line:#393c40;--text:#eceded;--dim:#a3a8ad;--go:#8fd18a;--warn:#f2b84b}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,sans-serif;display:grid;grid-template-columns:300px 1fr;min-height:100vh}
+aside{background:var(--panel);border-right:1px solid var(--line);padding:20px;display:flex;flex-direction:column;gap:22px;position:sticky;top:0;height:100vh;overflow:auto}
+h1{font-size:18px;margin:0}
+h2{font-size:15px;margin:0 0 8px}
+section>*+*{margin-top:8px}
+p{margin:0;color:var(--dim);font-size:13px}
+input,textarea,select,button{font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px 10px;width:100%}
+textarea{resize:vertical;min-height:120px}
+label.field{display:block;font-size:13px;color:var(--dim)}label.field>*{margin-top:4px;color:var(--text);font-size:15px}
+label.check{display:flex;gap:8px;align-items:center;font-size:14px}label.check input{width:auto}
+button{cursor:pointer;background:#2b2e31}button:hover{background:#363a3e}
+button.main{background:var(--go);border-color:var(--go);color:#10210f;font-weight:600}button.main:hover{background:#a5dfa1}
+button:disabled{opacity:.45;cursor:default}
+:focus-visible{outline:2px solid var(--go);outline-offset:1px}
+.row{display:flex;gap:8px}.row button{width:auto}
+main{padding:20px;min-width:0}
+#bar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:16px}
+#bar select{width:auto;max-width:100%}
+#status{color:var(--dim)}
+#error{background:#4a2321;border-radius:6px;padding:10px 12px;margin-bottom:16px}
+#done{background:#223823;border-radius:6px;padding:12px;margin-bottom:16px;overflow-wrap:anywhere}
+#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px}
+.card{min-width:0;content-visibility:auto;contain-intrinsic-size:210px 230px}
+.card button{padding:0;border:0;display:block;background:#0c0d0d;border-radius:6px 6px 0 0;overflow:hidden}
+.card img{display:block;width:100%;aspect-ratio:3/2;object-fit:contain}
+.card input{border-radius:0 0 6px 6px}
+.card.check input{border-color:var(--warn)}
+.note{display:block;font-size:12px;color:var(--dim);margin-top:4px;overflow-wrap:anywhere}.check .note b{color:var(--warn);font-weight:500}
+#empty{color:var(--dim);padding:15vh 0;text-align:center}
+dialog{background:#0c0d0d;color:inherit;border:0;padding:0;max-width:96vw;max-height:96vh}dialog::backdrop{background:#000c}
+dialog img{display:block;max-width:96vw;max-height:96vh}
+@media(max-width:760px){body{grid-template-columns:1fr}aside{position:static;height:auto;border-right:0;border-bottom:1px solid var(--line)}}
+</style>
+<aside>
+  <h1>Driver Photo Sorter</h1>
+  <section>
+    <h2>1. Photos</h2>
+    <label class="field">Folder<input id="path" placeholder="Paste a path or browse"></label>
+    <div class="row"><button id="browse">Browse…</button><button id="open">Open</button></div>
+  </section>
+  <section>
+    <h2>2. Drivers</h2>
+    <label class="field">Number and name, one per line<textarea id="roster" placeholder="23, Alex Smith&#10;7, Sam Jones" disabled></textarea></label>
+    <p>Optional. Without it, folders are named by number.</p>
+  </section>
+  <section>
+    <h2>3. Read numbers</h2>
+    <label class="field">Reader<select id="model"></select></label>
+    <label class="field">Claude API key<input id="key" type="password" autocomplete="off" placeholder="Blank if already set up"></label>
+    <p id="cost">Photos are sent to Claude to read the numbers.</p>
+    <button id="read" disabled>Read numbers</button>
+    <p>No key? Type the numbers under each photo instead.</p>
+  </section>
+  <section>
+    <h2>4. Sort</h2>
+    <label class="check"><input id="zips" type="checkbox">Also make a zip per driver</label>
+    <button id="sort" class="main" disabled>Copy into folders</button>
+    <p>Your originals are never moved or changed.</p>
+  </section>
+</aside>
+<main>
+  <div id="error" role="alert" hidden></div>
+  <div id="done" role="status" hidden></div>
+  <div id="bar" hidden>
+    <label>Show <select id="filter"></select></label>
+    <span id="status" role="status"></span>
+  </div>
+  <div id="grid"></div>
+  <div id="empty">Open a folder of photos to begin.</div>
+</main>
+<datalist id="drivers"></datalist>
+<dialog id="big"><img alt=""></dialog>
+<script>
+const $ = id => document.getElementById(id);
+let S = {photos: [], drivers: [], models: []}, polling = false;
+
+function fail(text) { $("error").textContent = text || ""; $("error").hidden = !text; }
+
+async function call(action, body) {
+  const options = body && {method: "POST", headers: {"X-Photo-Sorter": "1"}, body: JSON.stringify(body)};
+  let response;
+  try { response = await fetch("/api/" + action, options); }
+  catch { throw new Error("The app has stopped. Start it again, then reload this page."); }
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error);
+  return data;
+}
+
+// Runs an action with its button disabled, showing any problem at the top.
+async function run(button, work) {
+  fail(); button.disabled = true;
+  try { await work(); } catch (e) { fail(e.message); scrollTo(0, 0); }
+  button.disabled = false; buttons();
+}
+
+function buttons() {
+  const waiting = S.photos.filter(p => p.waiting).length;
+  $("read").textContent = S.running ? "Stop reading" : waiting ? `Read ${waiting} photos` : "Read numbers";
+  $("read").disabled = !S.running && !waiting;
+  $("sort").disabled = !S.photos.length || S.running;
+  $("roster").disabled = !S.folder || S.running;
+  const model = S.models.find(m => m.id === $("model").value);
+  $("cost").textContent = "Photos are sent to Claude to read the numbers." +
+    (waiting && model ? ` Rough cost for ${waiting}: $${(waiting * model.each).toFixed(2)}.` : "");
+}
+
+const needsCheck = p => !!p.problem;
+
+function shown(p) {
+  const f = $("filter").value;
+  return f === "all" || (f === "check" ? needsCheck(p) : !p.problem && p.folders.includes(f.slice(2)));
+}
+
+function fillCard(card, p) {
+  card.className = "card" + (p.problem && !p.waiting ? " check" : "");
+  const input = card.querySelector("input");
+  if (document.activeElement !== input) input.value = p.folders.join(", ");
+  const note = card.querySelector(".note");
+  note.textContent = p.name;
+  if (p.problem) { const b = document.createElement("b"); b.textContent = p.problem; note.append(" · ", b); }
+}
+
+function makeCard(p) {
+  const card = document.createElement("div");
+  card.dataset.id = p.id;
+  card.innerHTML = `<button><img loading="lazy"></button><input list="drivers" placeholder="Number or name"><span class="note"></span>`;
+  const img = card.querySelector("img");
+  img.src = `/thumb/${p.id}?${p.key}`; img.alt = "Enlarge " + p.name;
+  card.querySelector("button").onclick = () => { $("big").firstChild.src = `/photo/${p.id}?${p.key}`; $("big").showModal(); };
+  const input = card.querySelector("input");
+  input.setAttribute("aria-label", "Drivers in " + p.name);
+  input.onfocus = () => { input.select(); input.dataset.before = input.value; };
+  const save = async () => {
+    input.dataset.before = input.value;
+    try { S = await call("tag", {id: p.id, text: input.value}); fail(); refresh(); } catch (e) { fail(e.message); }
+  };
+  input.onblur = () => { if (input.value !== input.dataset.before) save(); };
+  // Enter also confirms an unsure number as it stands, then moves to the next photo.
+  input.onkeydown = e => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    const next = card.nextElementSibling;
+    save();
+    next ? next.querySelector("input").focus() : input.blur();
+  };
+  fillCard(card, p);
+  return card;
+}
+
+function filters() {
+  const counts = {};
+  S.photos.filter(p => !p.problem).forEach(p => p.folders.forEach(f => counts[f] = (counts[f] || 0) + 1));
+  const names = Object.keys(counts).sort((a, b) => a.localeCompare(b, undefined, {numeric: true}));
+  const keep = $("filter").value;
+  $("filter").replaceChildren(
+    new Option(`All photos (${S.photos.length})`, "all"),
+    new Option(`Needs review (${S.photos.filter(needsCheck).length})`, "check"),
+    ...names.map(n => new Option(`${n} (${counts[n]})`, "d:" + n)));
+  $("filter").value = keep; if (!$("filter").value) $("filter").value = "all";
+  $("drivers").replaceChildren(...[...new Set([...S.drivers, ...names])].map(n => new Option(n)));
+}
+
+// Updates cards in place, so photos don't jump around while you type.
+function refresh() {
+  filters(); buttons();
+  document.querySelectorAll(".card").forEach(c => fillCard(c, S.photos[c.dataset.id]));
+  const read = S.photos.filter(p => !p.waiting).length;
+  $("status").textContent = S.running ? `Reading… ${read} of ${S.photos.length}` : `${read} of ${S.photos.length} read or typed`;
+}
+
+function draw() {
+  $("bar").hidden = !S.photos.length;
+  filters();
+  const list = S.photos.filter(shown);
+  $("grid").replaceChildren(...list.map(makeCard));
+  $("empty").hidden = !!list.length;
+  $("empty").textContent = S.photos.length ? "Nothing here." : "Open a folder of photos to begin.";
+  refresh();
+}
+
+async function poll() {
+  if (polling) return; polling = true;
+  try {
+    while (S.running) { await new Promise(r => setTimeout(r, 1500)); S = await call("state"); refresh(); }
+    if (S.message) fail(S.message);
+  } catch (e) { fail(e.message); }
+  polling = false;
+}
+
+async function openFolder() {
+  S = await call("open", {path: $("path").value});
+  $("path").value = S.folder; $("roster").value = S.roster; $("done").hidden = true; $("filter").value = "all"; draw();
+}
+
+$("open").onclick = e => run(e.target, openFolder);
+$("path").onkeydown = e => { if (e.key === "Enter") run($("open"), openFolder); };
+$("browse").onclick = e => run(e.target, async () => {
+  const {path} = await call("browse", {}); if (path) { $("path").value = path; await openFolder(); }
+});
+$("roster").onchange = async () => { try { S = await call("roster", {text: $("roster").value}); refresh(); } catch (e) { fail(e.message); } };
+$("model").onchange = buttons;
+$("filter").onchange = draw;
+$("read").onclick = e => run(e.target, async () => {
+  S = await call(S.running ? "stop" : "read", {model: $("model").value, key: $("key").value}); refresh(); poll();
+});
+$("sort").onclick = e => run(e.target, async () => {
+  $("sort").textContent = "Copying…"; $("done").hidden = true;
+  try {
+    const r = await call("sort", {zips: $("zips").checked});
+    const list = Object.entries(r.folders).map(([n, c]) => `${n} (${c})`).join(", ");
+    $("done").textContent = `Done. Your folders are in ${r.path}: ${list}`; $("done").hidden = false; scrollTo(0, 0);
+  } finally { $("sort").textContent = "Copy into folders"; }
+});
+$("big").onclick = () => $("big").close();
+
+(async () => {
+  try {
+    S = await call("state");
+    $("model").replaceChildren(...S.models.map(m => new Option(m.label, m.id)));
+    $("path").value = S.folder; $("roster").value = S.roster || ""; draw(); poll();
+  } catch (e) { fail(e.message); }
+})();
+</script>
+</html>
